@@ -15,9 +15,28 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import CoordinateTransformer from '../../utils/CoordinateTransformer';
 import CameraOrientationManager from '../../utils/CameraOrientationManager';
 import { PANORAMA_TOUR_CONFIG, getEasingFunction } from '../../config';
+import { preloadPanolens, preloadPanorama } from '../../services/panoramaPreloader';
 import { validatePanoramaNode } from '../../types';
+import { logger } from '../../utils/logger';
 
-export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVisible }) {
+const SHADOW_MAP_SIZES = {
+  low: 512,
+  medium: 1024,
+  high: 2048
+};
+
+let cachedObjModel = null;
+let objLoaderPromise = null;
+
+export default function EnterpriseScene3D({
+  panoramaNodes,
+  onPanoramaClick,
+  isVisible,
+  transitionProgress = 0,
+  onCameraProgress
+}) {
+  const sceneConfig = PANORAMA_TOUR_CONFIG.scene || {};
+  const hotspotIntervalMs = 1000 / (sceneConfig.hotspotUpdateHz || 30);
   const mountRef = useRef(null);
   const sceneRef = useRef(null);
   const rendererRef = useRef(null);
@@ -29,6 +48,71 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
   const cameraAnimationRef = useRef(null);
   const isAnimatingRef = useRef(false);
   const fadeModelRef = useRef(1.0);
+  const needsRenderRef = useRef(true);
+  const shouldRenderRef = useRef(true);
+  const lastHotspotUpdateRef = useRef(performance.now());
+  const fadeMaterialsRef = useRef([]);
+  const requestRenderRef = useRef(() => {});
+  const shadowEnabledRef = useRef(true);
+  const lastMaterialUpdateRef = useRef(0);
+  const materialUpdateThrottleMs = 16; // ~60fps for material updates
+  const sharedHotspotGeometryRef = useRef(null);
+  const sharedHotspotMaterialRef = useRef(null);
+  
+  useEffect(() => {
+    if (sceneConfig.pauseRenderWhenHidden) {
+      const wasRendering = shouldRenderRef.current;
+      
+      // Determine if we should render:
+      // - Always render if scene is visible (no active panorama)
+      // - Render if transitioning (progress < 0.99) - works for both directions
+      // - Don't render only when fully transitioned to panorama (progress >= 0.99 and not visible)
+      shouldRenderRef.current = isVisible || transitionProgress < 0.99;
+      
+      // Disable shadows early during transition TO panorama for performance
+      // But keep shadows when transitioning back
+      if (rendererRef.current && shadowEnabledRef.current) {
+        const shouldDisableShadows = !isVisible && transitionProgress > 0.3;
+        if (shouldDisableShadows && rendererRef.current.shadowMap.enabled) {
+          rendererRef.current.shadowMap.enabled = false;
+          shadowEnabledRef.current = false;
+          logger.verbose('🔧 Shadows disabled during transition to panorama');
+        } else if (!shouldDisableShadows && !rendererRef.current.shadowMap.enabled && sceneConfig.enableShadows) {
+          rendererRef.current.shadowMap.enabled = true;
+          shadowEnabledRef.current = true;
+          logger.verbose('🔧 Shadows re-enabled');
+        }
+      }
+      
+      // Only request render if state changed
+      if (wasRendering !== shouldRenderRef.current) {
+        if (controlsRef.current) {
+          controlsRef.current.enabled = shouldRenderRef.current;
+        }
+        // Always request render when enabling, but also when disabling to ensure final frame
+        // If re-enabling rendering, force immediate render to avoid black screen
+        if (shouldRenderRef.current && !wasRendering) {
+          // Force a render immediately to ensure visibility
+          needsRenderRef.current = true;
+          // Ensure render loop is running - force start if needed
+          if (rendererRef.current && sceneRef.current && cameraRef.current && !animationIdRef.current) {
+            // Force immediate render
+            rendererRef.current.render(sceneRef.current, cameraRef.current);
+          }
+        }
+        requestRenderRef.current();
+      } else if (shouldRenderRef.current) {
+        // Even if state didn't change, if we should render, ensure we request a render
+        // This handles cases where render loop might have stopped
+        requestRenderRef.current();
+      }
+    } else {
+      shouldRenderRef.current = true;
+      if (controlsRef.current) {
+        controlsRef.current.enabled = true;
+      }
+    }
+  }, [isVisible, transitionProgress, sceneConfig.pauseRenderWhenHidden]);
   
   // Enterprise utilities
   const transformerRef = useRef(null);
@@ -37,10 +121,13 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
   const buildingCenterRef = useRef(new THREE.Vector3(0, 0, 0));
 
   useEffect(() => {
-    if (!mountRef.current || !isVisible) return;
+    if (!mountRef.current) return;
 
-    console.log('🏗️ Initializing Enterprise 3D Scene');
-    console.log('═══════════════════════════════════════════');
+    logger.log('🏗️ Initializing Enterprise 3D Scene');
+    logger.verbose('═══════════════════════════════════════════');
+
+    fadeMaterialsRef.current = [];
+    hotspotsRef.current = [];
 
     // Initialize coordinate transformer
     transformerRef.current = new CoordinateTransformer({
@@ -55,7 +142,9 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
       buildingCenter: buildingCenterRef.current
     });
 
-    orientationManagerRef.current.logConfig();
+    if (logger.verbose !== (() => {})) {
+      orientationManagerRef.current.logConfig();
+    }
 
     // Initialize Three.js scene
     const scene = new THREE.Scene();
@@ -74,10 +163,17 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
     cameraRef.current = camera;
 
     // Renderer setup
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    const renderer = new THREE.WebGLRenderer({ antialias: sceneConfig.antialias !== false });
+    const pixelRatioCap = sceneConfig.pixelRatioCap ?? (window.devicePixelRatio || 1);
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, pixelRatioCap);
+    renderer.setPixelRatio(pixelRatio);
     renderer.setSize(window.innerWidth, window.innerHeight);
-    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.enabled = sceneConfig.enableShadows !== false;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    if (renderer.shadowMap.enabled) {
+      renderer.shadowMap.autoUpdate = false;
+      renderer.shadowMap.needsUpdate = true;
+    }
     mountRef.current.appendChild(renderer.domElement);
     rendererRef.current = renderer;
 
@@ -87,15 +183,21 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
 
     const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
     directionalLight.position.set(50, 100, 50);
-    directionalLight.castShadow = true;
-    directionalLight.shadow.mapSize.width = 2048;
-    directionalLight.shadow.mapSize.height = 2048;
-    directionalLight.shadow.camera.near = 0.5;
-    directionalLight.shadow.camera.far = 500;
-    directionalLight.shadow.camera.left = -200;
-    directionalLight.shadow.camera.right = 200;
-    directionalLight.shadow.camera.top = 200;
-    directionalLight.shadow.camera.bottom = -200;
+    const shadowQuality = sceneConfig.shadowQuality || 'medium';
+    const shadowMapSize = SHADOW_MAP_SIZES[shadowQuality] || SHADOW_MAP_SIZES.medium;
+    if (renderer.shadowMap.enabled) {
+      directionalLight.castShadow = true;
+      directionalLight.shadow.mapSize.width = shadowMapSize;
+      directionalLight.shadow.mapSize.height = shadowMapSize;
+      directionalLight.shadow.camera.near = 0.5;
+      directionalLight.shadow.camera.far = 500;
+      directionalLight.shadow.camera.left = -200;
+      directionalLight.shadow.camera.right = 200;
+      directionalLight.shadow.camera.top = 200;
+      directionalLight.shadow.camera.bottom = -200;
+    } else {
+      directionalLight.castShadow = false;
+    }
     scene.add(directionalLight);
 
     const fillLight = new THREE.DirectionalLight(0xffffff, 0.3);
@@ -115,147 +217,184 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
     
     controlsRef.current = controls;
 
-    // Load OBJ model
     const loader = new OBJLoader();
-    loader.load(
-      '/assets/highpoly28102025.obj',
-      (object) => {
-        console.log('✅ OBJ model loaded successfully');
-        
-        // Filter building objects (same as old Scene.js)
-        const buildingObjects = [];
-        object.traverse((child) => {
-          if (child.isMesh) {
-            const box = new THREE.Box3().setFromObject(child);
-            const size = box.getSize(new THREE.Vector3());
-            const maxDim = Math.max(size.x, size.y, size.z);
-            const name = (child.name || '').toLowerCase();
-            const isCameraMarker = name.startsWith('cam_');
-            const isEnclosingSphere = name.includes('geosphere') || name.includes('sphere') || name.includes('glass');
-            if (maxDim > 1 && !isCameraMarker && !isEnclosingSphere) {
-              buildingObjects.push(child);
-            }
-          }
-        });
-        
-        console.log(`Found ${buildingObjects.length} building mesh objects`);
-        
-        // Create building group
-        const buildingGroup = new THREE.Group();
-        buildingObjects.forEach((mesh) => buildingGroup.add(mesh.clone()));
-        
-        // Remove original and add building group
-        while (object.children.length > 0) {
-          object.remove(object.children[0]);
-        }
-        object.add(buildingGroup);
-        
-        // Calculate bounding box
-        let box = new THREE.Box3().setFromObject(buildingGroup);
-        let center = box.getCenter(new THREE.Vector3());
-        let size = box.getSize(new THREE.Vector3());
-        
-        // Place building on ground
-        buildingGroup.position.x -= center.x;
-        buildingGroup.position.z -= center.z;
-        buildingGroup.position.y -= box.min.y;
-        
-        // Apply Z-up → Y-up conversion
-        console.log('Applying Z-up → Y-up conversion: rotateX(-90°)');
-        buildingGroup.rotation.x = -Math.PI / 2;
-        
-        // Recompute bounds after rotation
-        box = new THREE.Box3().setFromObject(buildingGroup);
-        center = box.getCenter(new THREE.Vector3());
-        size = box.getSize(new THREE.Vector3());
-        buildingGroup.position.x -= center.x;
-        buildingGroup.position.z -= center.z;
-        buildingGroup.position.y -= box.min.y;
 
-        // Store building reference
-        buildingGroupRef.current = buildingGroup;
-        buildingCenterRef.current = center.clone(); // Store center for hotspot centering
-        orientationManagerRef.current.setBuildingCenter(new THREE.Vector3(0, 0, 0));
-        
-        console.log('🏗️ Building group position after centering:', {
-          x: buildingGroup.position.x.toFixed(2),
-          y: buildingGroup.position.y.toFixed(2),
-          z: buildingGroup.position.z.toFixed(2)
-        });
+    // Create hotspots group early so it's available for createHotspots function
+    const hotspotGroup = new THREE.Group();
+    scene.add(hotspotGroup);
 
-        console.log('🏗️ Building centered at:', buildingCenterRef.current);
-        console.log('   Building size:', {
-          x: size.x.toFixed(2),
-          y: size.y.toFixed(2),
-          z: size.z.toFixed(2)
-        });
-
-        // Apply materials
-        object.traverse((child) => {
-          if (child.isMesh) {
-            child.castShadow = true;
-            child.receiveShadow = true;
-            child.material = new THREE.MeshStandardMaterial({
-              color: 0xaaaaaa,
-              roughness: 0.7,
-              metalness: 0.3,
-              side: THREE.DoubleSide,
-            });
-          }
-        });
-
-        scene.add(object);
-        modelRef.current = object;
-
-        // Fit camera
-        try {
-          const newBox = new THREE.Box3().setFromObject(buildingGroup);
-          const newSize = newBox.getSize(new THREE.Vector3());
-          const maxSize = Math.max(newSize.x, newSize.y, newSize.z);
-          
-          const fitHeightDistance = maxSize / (2 * Math.atan((Math.PI * camera.fov) / 360));
-          const fitWidthDistance = fitHeightDistance / camera.aspect;
-          const distance = Math.max(fitHeightDistance, fitWidthDistance) * 1.5;
-          
-          camera.position.set(distance * 0.7, distance * 0.5, distance * 0.7);
-          camera.lookAt(0, 0, 0);
-          camera.near = 0.1;
-          camera.far = Math.max(maxSize * 10, 10000);
-          camera.updateProjectionMatrix();
-          controls.target.copy(new THREE.Vector3(0, 0, 0));
-          controls.update();
-        } catch (e) {
-          console.warn('Could not fit camera:', e);
-        }
-
-        // Create hotspots
-        createHotspots();
-        
-        // Add axes helper if enabled
-        if (PANORAMA_TOUR_CONFIG.ui.showAxesHelper) {
-          const axesHelper = new THREE.AxesHelper(PANORAMA_TOUR_CONFIG.ui.axesHelperSize);
-          axesHelper.position.set(0, 0, 0);
-          scene.add(axesHelper);
-          console.log('🎯 Added XYZ axes at origin');
-        }
-
-        if (modelRef.current) {
-          modelRef.current.traverse((child) => {
-            if (child.isMesh && child.material) {
-              child.material.opacity = 1;
-              child.material.transparent = false;
-            }
-          });
-        }
-      },
-      (progress) => {
-        const percentComplete = (progress.loaded / progress.total) * 100;
-        console.log('Model loading:', percentComplete.toFixed(2) + '%');
-      },
-      (error) => {
-        console.error('❌ Error loading OBJ:', error);
+    const prepareModelIfNeeded = (object) => {
+      if (object.userData.__processed) {
+        return;
       }
-    );
+
+      logger.log('✅ OBJ model loaded successfully');
+
+      const buildingObjects = [];
+      object.traverse((child) => {
+        if (child.isMesh) {
+          const box = new THREE.Box3().setFromObject(child);
+          const size = box.getSize(new THREE.Vector3());
+          const maxDim = Math.max(size.x, size.y, size.z);
+          const name = (child.name || '').toLowerCase();
+          const isCameraMarker = name.startsWith('cam_');
+          const isEnclosingSphere = name.includes('geosphere') || name.includes('sphere') || name.includes('glass');
+          if (maxDim > 1 && !isCameraMarker && !isEnclosingSphere) {
+            buildingObjects.push(child);
+          }
+        }
+      });
+
+      logger.verbose(`Found ${buildingObjects.length} building mesh objects`);
+
+      const buildingGroup = new THREE.Group();
+      buildingGroup.name = '__enterprise_building__';
+      buildingObjects.forEach((mesh) => buildingGroup.add(mesh.clone()));
+
+      while (object.children.length > 0) {
+        object.remove(object.children[0]);
+      }
+      object.add(buildingGroup);
+
+      let box = new THREE.Box3().setFromObject(buildingGroup);
+      let center = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3());
+
+      buildingGroup.position.x -= center.x;
+      buildingGroup.position.z -= center.z;
+      buildingGroup.position.y -= box.min.y;
+
+      logger.verbose('Applying Z-up → Y-up conversion: rotateX(-90°)');
+      buildingGroup.rotation.x = -Math.PI / 2;
+
+      box = new THREE.Box3().setFromObject(buildingGroup);
+      center = box.getCenter(new THREE.Vector3());
+      buildingGroup.position.x -= center.x;
+      buildingGroup.position.z -= center.z;
+      buildingGroup.position.y -= box.min.y;
+
+      object.traverse((child) => {
+        if (child.isMesh) {
+          child.castShadow = true;
+          child.receiveShadow = true;
+          const material = new THREE.MeshStandardMaterial({
+            color: 0xaaaaaa,
+            roughness: 0.7,
+            metalness: 0.3,
+            side: THREE.DoubleSide,
+          });
+          child.material = material;
+          const materials = Array.isArray(child.material) ? child.material : [child.material];
+          fadeMaterialsRef.current.push(...materials);
+        }
+      });
+
+      object.userData.__processed = true;
+      object.userData.__buildingCenter = [0, 0, 0];
+      object.userData.__boundingSize = [size.x, size.y, size.z];
+    };
+
+    const handleModelLoaded = (object) => {
+      prepareModelIfNeeded(object);
+
+      scene.add(object);
+      modelRef.current = object;
+
+      const buildingGroup = object.getObjectByName('__enterprise_building__');
+      if (buildingGroup) {
+        buildingGroupRef.current = buildingGroup;
+      }
+
+      const centerArray = object.userData.__buildingCenter || [0, 0, 0];
+      buildingCenterRef.current = new THREE.Vector3().fromArray(centerArray);
+      orientationManagerRef.current.setBuildingCenter(new THREE.Vector3(0, 0, 0));
+
+      try {
+        const newBox = new THREE.Box3().setFromObject(object);
+        const newSize = newBox.getSize(new THREE.Vector3());
+        const maxSize = Math.max(newSize.x, newSize.y, newSize.z);
+
+        const fitHeightDistance = maxSize / (2 * Math.atan((Math.PI * camera.fov) / 360));
+        const fitWidthDistance = fitHeightDistance / camera.aspect;
+        const distance = Math.max(fitHeightDistance, fitWidthDistance) * 1.5;
+
+        camera.position.set(distance * 0.7, distance * 0.5, distance * 0.7);
+        camera.lookAt(0, 0, 0);
+        camera.near = 0.1;
+        camera.far = Math.max(maxSize * 10, 10000);
+        camera.updateProjectionMatrix();
+        controls.target.copy(new THREE.Vector3(0, 0, 0));
+        controls.update();
+      } catch (e) {
+        logger.warn('Could not fit camera:', e);
+      }
+
+      createHotspots();
+
+      if (PANORAMA_TOUR_CONFIG.ui.showAxesHelper && !scene.getObjectByName('__enterprise_axes_helper__')) {
+        const axesHelper = new THREE.AxesHelper(PANORAMA_TOUR_CONFIG.ui.axesHelperSize);
+        axesHelper.position.set(0, 0, 0);
+        axesHelper.name = '__enterprise_axes_helper__';
+        scene.add(axesHelper);
+        logger.verbose('🎯 Added XYZ axes at origin');
+      }
+
+      if (modelRef.current) {
+        modelRef.current.traverse((child) => {
+          if (child.isMesh && child.material) {
+            child.material.opacity = 1;
+            child.material.transparent = false;
+          }
+        });
+      }
+      if (renderer.shadowMap.enabled) {
+        renderer.shadowMap.needsUpdate = true;
+      }
+    };
+
+    const loadModel = () => {
+      if (cachedObjModel) {
+        // Use cached model directly if already processed, avoid unnecessary clone
+        if (cachedObjModel.userData.__processed) {
+          handleModelLoaded(cachedObjModel.clone(true));
+        } else {
+          // Process first, then cache
+          prepareModelIfNeeded(cachedObjModel);
+          handleModelLoaded(cachedObjModel.clone(true));
+        }
+        requestRenderRef.current();
+        return;
+      }
+
+      if (!objLoaderPromise) {
+        objLoaderPromise = new Promise((resolve, reject) => {
+          loader.load(
+            '/assets/highpoly28102025.obj',
+            (object) => resolve(object),
+            undefined,
+            reject
+          );
+        });
+      }
+
+      objLoaderPromise
+        .then((object) => {
+          if (!mountRef.current) return;
+          // Process model before caching
+          prepareModelIfNeeded(object);
+          if (!cachedObjModel) {
+            cachedObjModel = object;
+          }
+          // Clone for this instance
+          handleModelLoaded(object.clone(true));
+          requestRenderRef.current();
+        })
+        .catch((error) => {
+          logger.error('❌ Error loading OBJ:', error);
+        });
+    };
+
+    loadModel();
 
     // Create ground
     const groundGeometry = new THREE.PlaneGeometry(1000, 1000);
@@ -264,28 +403,42 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
       roughness: 0.8,
       metalness: 0.2,
     });
+    fadeMaterialsRef.current.push(groundMaterial);
     const ground = new THREE.Mesh(groundGeometry, groundMaterial);
     ground.rotation.x = -Math.PI / 2;
     ground.position.y = 0;
     ground.receiveShadow = true;
     scene.add(ground);
-
-    // Create hotspots
-    const hotspotGroup = new THREE.Group();
-    scene.add(hotspotGroup);
     
     function createHotspots() {
-      console.log('\n🎯 Creating hotspots:');
-      console.log('═══════════════════════════════');
+      logger.verbose('\n🎯 Creating hotspots:');
+      logger.verbose('═══════════════════════════════');
       
       while (hotspotGroup.children.length > 0) {
         hotspotGroup.remove(hotspotGroup.children[0]);
       }
       hotspotsRef.current = [];
       
+      // Create shared geometry and material for better performance
+      if (!sharedHotspotGeometryRef.current) {
+        sharedHotspotGeometryRef.current = new THREE.SphereGeometry(
+          PANORAMA_TOUR_CONFIG.hotspot.radius, 
+          16, 
+          16
+        );
+      }
+      if (!sharedHotspotMaterialRef.current) {
+        sharedHotspotMaterialRef.current = new THREE.MeshStandardMaterial({
+          color: PANORAMA_TOUR_CONFIG.hotspot.color,
+          emissive: PANORAMA_TOUR_CONFIG.hotspot.emissiveColor,
+          transparent: true,
+          opacity: PANORAMA_TOUR_CONFIG.hotspot.opacity,
+        });
+      }
+      
       panoramaNodes.forEach((node) => {
         if (!validatePanoramaNode(node)) {
-          console.error(`Skipping invalid node #${node.id}`);
+          logger.error(`Skipping invalid node #${node.id}`);
           return;
         }
 
@@ -307,26 +460,18 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
           finalPosition.z += buildingGroupRef.current.position.z;
         }
         
-        console.log(`\nHotspot ${node.id}:`);
-        console.log(`  Original (Z-up): (${node.x.toFixed(2)}, ${node.y.toFixed(2)}, ${node.z.toFixed(2)})`);
-        console.log(`  Transformed (Y-up): (${transformedNode.transformedPosition.x.toFixed(2)}, ${transformedNode.transformedPosition.y.toFixed(2)}, ${transformedNode.transformedPosition.z.toFixed(2)})`);
-        console.log(`  After centering: (${finalPosition.x.toFixed(2)}, ${finalPosition.y.toFixed(2)}, ${finalPosition.z.toFixed(2)})`);
+        logger.verbose(`\nHotspot ${node.id}:`);
+        logger.verbose(`  Original (Z-up): (${node.x.toFixed(2)}, ${node.y.toFixed(2)}, ${node.z.toFixed(2)})`);
+        logger.verbose(`  Transformed (Y-up): (${transformedNode.transformedPosition.x.toFixed(2)}, ${transformedNode.transformedPosition.y.toFixed(2)}, ${transformedNode.transformedPosition.z.toFixed(2)})`);
+        logger.verbose(`  After centering: (${finalPosition.x.toFixed(2)}, ${finalPosition.y.toFixed(2)}, ${finalPosition.z.toFixed(2)})`);
 
-        // Create hotspot geometry
-        const geometry = new THREE.SphereGeometry(
-          PANORAMA_TOUR_CONFIG.hotspot.radius, 
-          16, 
-          16
+        // Use shared geometry and material for better performance
+        const hotspot = new THREE.Mesh(
+          sharedHotspotGeometryRef.current,
+          sharedHotspotMaterialRef.current.clone() // Clone material for per-instance opacity control
         );
-        const material = new THREE.MeshStandardMaterial({
-          color: PANORAMA_TOUR_CONFIG.hotspot.color,
-          emissive: PANORAMA_TOUR_CONFIG.hotspot.emissiveColor,
-          transparent: true,
-          opacity: PANORAMA_TOUR_CONFIG.hotspot.opacity,
-        });
-        const hotspot = new THREE.Mesh(geometry, material);
         hotspot.position.copy(finalPosition);
-        hotspot.castShadow = true;
+        hotspot.castShadow = false;
         
         // Store transformed data with final centered position for camera animation
         hotspot.userData = {
@@ -378,7 +523,8 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
         hotspotsRef.current.push({ hotspot });
       });
       
-      console.log(`✅ Created ${hotspotsRef.current.length} hotspots`);
+      logger.log(`✅ Created ${hotspotsRef.current.length} hotspots`);
+      requestRenderRef.current();
     }
 
     // Raycaster for clicks
@@ -400,19 +546,26 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
         const clickedHotspot = intersects[0].object;
         const node = clickedHotspot.userData;
         
-        console.log(`✅ Hotspot #${node.id} clicked`);
+        logger.log(`✅ Hotspot #${node.id} clicked`);
         
         controls.enabled = false;
         event.preventDefault();
         event.stopPropagation();
         isAnimatingRef.current = true;
         
+        // Trigger panorama loading immediately
+        logger.verbose('📷 Triggering panorama load immediately');
+        onPanoramaClick(node);
+        
+        // Kick off background preloading for panorama assets
+        preloadPanolens().catch(() => {});
+        preloadPanorama(node.image, PANORAMA_TOUR_CONFIG.panorama.crossOrigin).catch(() => {});
+
         // Animate camera
         animateCameraToHotspot(node, () => {
           controls.enabled = true;
           isAnimatingRef.current = false;
-          console.log('📷 3D camera ready - triggering panorama');
-          onPanoramaClick(node);
+          logger.verbose('📷 3D camera animation complete');
         });
       }
     };
@@ -433,7 +586,7 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
       });
       
       if (!cameraState) {
-        console.error('❌ Could not calculate camera state');
+        logger.error('❌ Could not calculate camera state');
         if (onComplete) onComplete();
         return;
       }
@@ -442,15 +595,18 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
       const targetQuaternion = cameraState.quaternion ? cameraState.quaternion.clone() : null;
       const targetLookAt = cameraState.target ? cameraState.target.clone() : new THREE.Vector3(0, 0, 0);
       const duration = PANORAMA_TOUR_CONFIG.camera.animationDuration;
-      const fadeStartTime = Date.now();
-      const fadeDuration = PANORAMA_TOUR_CONFIG.camera.fadeStartDelay;
-      const startTime = Date.now();
+      const startTime = performance.now(); // Use performance.now() for better accuracy
       const easingFunc = getEasingFunction(PANORAMA_TOUR_CONFIG.camera.easingFunction);
 
-      const animate = () => {
-        const elapsed = Date.now() - startTime;
+        const animate = () => {
+        requestRenderRef.current();
+        const elapsed = performance.now() - startTime; // Use performance.now() for better accuracy
         const progress = Math.min(elapsed / duration, 1);
         const eased = easingFunc(progress);
+          // Update camera progress (throttled in parent component)
+          if (onCameraProgress) {
+            onCameraProgress(progress);
+          }
 
         // Interpolate position
         camera.position.lerpVectors(startPosition, targetPosition, eased);
@@ -469,13 +625,6 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
         controls.update();
         controls.enabled = false;
 
-        // Fade out
-        const fadeElapsed = Date.now() - fadeStartTime;
-        if (fadeElapsed > fadeDuration) {
-          const fadeProgress = Math.min((fadeElapsed - fadeDuration) / PANORAMA_TOUR_CONFIG.camera.fadeDuration, 1);
-          fadeModelRef.current = 1 - fadeProgress;
-        }
-
         if (progress < 1) {
           cameraAnimationRef.current = requestAnimationFrame(animate);
         } else {
@@ -488,14 +637,15 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
           // Re-enable controls on next frame to prevent damping snap
           requestAnimationFrame(() => { controls.enabled = true; });
           fadeModelRef.current = 0;
+          requestRenderRef.current();
           
-          console.log('✅ 3D Camera animation complete');
-          console.log('  Final camera position:', {
+          logger.verbose('✅ 3D Camera animation complete');
+          logger.verbose('  Final camera position:', {
             x: camera.position.x.toFixed(2),
             y: camera.position.y.toFixed(2),
             z: camera.position.z.toFixed(2)
           });
-          console.log('  Final camera quaternion:', {
+          logger.verbose('  Final camera quaternion:', {
             x: camera.quaternion.x.toFixed(3),
             y: camera.quaternion.y.toFixed(3),
             z: camera.quaternion.z.toFixed(3),
@@ -509,51 +659,77 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
       cameraAnimationRef.current = requestAnimationFrame(animate);
     };
     
-    // Animation loop
-    const animate = () => {
-      animationIdRef.current = requestAnimationFrame(animate);
-      controls.update();
+    // Animation loop - always keep running to avoid restart delays
+    const renderLoop = () => {
+      animationIdRef.current = null;
 
-      // Pulse hotspots
-      const time = Date.now() * 0.001;
-      hotspotsRef.current.forEach(({ hotspot }) => {
-        const pulse = Math.sin(time * PANORAMA_TOUR_CONFIG.hotspot.pulseSpeed + hotspot.position.x * 0.01) * 0.2 + 1;
-        hotspot.scale.setScalar(pulse);
-      });
+      // Always update controls (needed for smooth transitions)
+      const controlsChanged = controls.update();
+      const now = performance.now();
+      const hotspotDue = (now - lastHotspotUpdateRef.current) >= hotspotIntervalMs;
 
-      // Apply fade
-      if (modelRef.current) {
-        modelRef.current.traverse((child) => {
-          if (child.isMesh && child.material) {
-            if (Array.isArray(child.material)) {
-              child.material.forEach((mat) => {
-                if (mat.opacity !== undefined) {
-                  mat.opacity = fadeModelRef.current;
-                  mat.transparent = fadeModelRef.current < 1;
-                }
-              });
-            } else {
-              child.material.opacity = fadeModelRef.current;
-              child.material.transparent = fadeModelRef.current < 1;
+      // Determine if we should actually render a frame
+      const shouldRenderFrame =
+        shouldRenderRef.current && (
+          needsRenderRef.current ||
+          cameraAnimationRef.current !== null ||
+          controlsChanged ||
+          hotspotDue
+        );
+
+      // Always continue the loop, but only render when needed
+      if (!shouldRenderFrame) {
+        // Don't render, but keep loop running
+        animationIdRef.current = requestAnimationFrame(renderLoop);
+        return;
+      }
+
+      // Only update hotspots if scene is visible and not transitioning heavily
+      // Note: transitionProgress is passed as prop, check via fadeModelRef instead
+      if (hotspotDue && shouldRenderRef.current && fadeModelRef.current > 0.1) {
+        lastHotspotUpdateRef.current = now;
+        const time = now * 0.001;
+        const fadeOpacity = fadeModelRef.current * 0.8;
+        const needsTransparency = fadeModelRef.current < 1;
+        
+        // Batch hotspot updates for better performance
+        hotspotsRef.current.forEach(({ hotspot }) => {
+          if (hotspot.visible) {
+            const pulse = Math.sin(time * PANORAMA_TOUR_CONFIG.hotspot.pulseSpeed + hotspot.position.x * 0.01) * 0.2 + 1;
+            hotspot.scale.setScalar(pulse);
+            
+            if (hotspot.material) {
+              hotspot.material.opacity = fadeOpacity;
+              hotspot.material.transparent = needsTransparency;
             }
           }
         });
       }
-      
-      hotspotsRef.current.forEach(({ hotspot }) => {
-        if (hotspot.material) {
-          hotspot.material.opacity = fadeModelRef.current * 0.8;
-        }
-      });
 
-      renderer.render(scene, camera);
+      // Only render if we should render
+      if (shouldRenderRef.current) {
+        renderer.render(scene, camera);
+      }
+      needsRenderRef.current = false;
+      animationIdRef.current = requestAnimationFrame(renderLoop);
     };
-    animate();
+
+    requestRenderRef.current = () => {
+      needsRenderRef.current = true;
+      if (!animationIdRef.current) {
+        animationIdRef.current = requestAnimationFrame(renderLoop);
+      }
+    };
+    requestRenderRef.current();
 
     const handleResize = () => {
       camera.aspect = window.innerWidth / window.innerHeight;
       camera.updateProjectionMatrix();
+      const pixelRatioCap = sceneConfig.pixelRatioCap ?? (window.devicePixelRatio || 1);
+      const pixelRatio = Math.min(window.devicePixelRatio || 1, pixelRatioCap);
+      renderer.setPixelRatio(pixelRatio);
       renderer.setSize(window.innerWidth, window.innerHeight);
+      requestRenderRef.current();
     };
     window.addEventListener('resize', handleResize);
 
@@ -562,6 +738,10 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
       window.removeEventListener('click', onMouseClick);
       if (renderer.domElement) {
         renderer.domElement.removeEventListener('click', onMouseClick);
+      }
+      const axes = scene.getObjectByName('__enterprise_axes_helper__');
+      if (axes) {
+        scene.remove(axes);
       }
       
       if (cameraAnimationRef.current) {
@@ -576,14 +756,47 @@ export default function EnterpriseScene3D({ panoramaNodes, onPanoramaClick, isVi
         mountRef.current.removeChild(renderer.domElement);
       }
       renderer.dispose();
+      fadeMaterialsRef.current = [];
+      requestRenderRef.current = () => {};
     };
-  }, [panoramaNodes, onPanoramaClick, isVisible]);
+  }, [panoramaNodes, onPanoramaClick]);
   
   useEffect(() => {
-    if (isVisible) {
-      fadeModelRef.current = 1.0;
+    const now = performance.now();
+    // Throttle material updates to avoid excessive re-renders
+    if (now - lastMaterialUpdateRef.current < materialUpdateThrottleMs) {
+      return;
     }
-  }, [isVisible]);
+    lastMaterialUpdateRef.current = now;
+    
+    let target = 1.0;
+    if (!isVisible) {
+      target = Math.max(0, 1 - transitionProgress);
+    }
+    fadeModelRef.current = target;
+    const needsTransparency = target < 1;
+    
+    // Batch material updates
+    const materials = fadeMaterialsRef.current;
+    for (let i = 0; i < materials.length; i++) {
+      const material = materials[i];
+      if (!material) continue;
+      material.opacity = target;
+      material.transparent = needsTransparency;
+    }
+    
+    // Update hotspot materials (opacity already handled in render loop for better performance)
+    // Only update if not in render loop to avoid double updates
+    if (!shouldRenderRef.current || transitionProgress >= 0.9) {
+      const hotspotOpacity = target * 0.8;
+      hotspotsRef.current.forEach(({ hotspot }) => {
+        if (hotspot.material) {
+          hotspot.material.opacity = hotspotOpacity;
+          hotspot.material.transparent = needsTransparency;
+        }
+      });
+    }
+  }, [isVisible, transitionProgress]);
 
   return <div ref={mountRef} className="w-full h-full" />;
 }

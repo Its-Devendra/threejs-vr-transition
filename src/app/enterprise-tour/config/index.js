@@ -52,12 +52,36 @@ export const PANORAMA_TOUR_CONFIG = {
   panorama: {
     crossOrigin: 'anonymous',
     loadingTimeout: 2000,
-    cubemapFormat: 'auto' // 'auto', 'horizontal', 'cross'
+    cubemapFormat: 'auto', // 'auto', 'horizontal', 'cross'
+    // Level of Detail settings for dynamic resolution
+    lod: {
+      levels: [
+        { name: 'ultra_low', maxFaceSize: 128, jpegQuality: 0.2, transitionDelay: 0 },      // Instant canvas display
+        { name: 'low', maxFaceSize: 256, jpegQuality: 0.4, transitionDelay: 900 },          // First quality bump
+        { name: 'medium', maxFaceSize: 384, jpegQuality: 0.6, transitionDelay: 1800 },      // Second quality bump
+        { name: 'high', maxFaceSize: 640, jpegQuality: 0.75, transitionDelay: 2800 },
+        { name: 'ultra_high', maxFaceSize: 896, jpegQuality: 0.82, transitionDelay: 3800 },  // Final polish
+        // { name: 'ultra_highest', maxFaceSize: 1024, jpegQuality: 1, transitionDelay: 4800 }  // Final polish
+      ],
+      transitionDuration: 600, // ms for LOD level transitions
+      startLevel: 'ultra_low', // Initial LOD level during transitions
+      finalLevel: 'ultra_high' // Final LOD level after transition completes
+    }
+  },
+
+  // Scene rendering settings
+  scene: {
+    antialias: true,
+    pixelRatioCap: 1.5,
+    enableShadows: true,
+    shadowQuality: 'medium', // 'low' | 'medium' | 'high'
+    pauseRenderWhenHidden: true,
+    hotspotUpdateHz: 30
   },
   
   // UI settings
   ui: {
-    transitionDuration: 500,     // ms
+    transitionDuration: 800,     // ms - increased for smoother overlap
     showAxesHelper: true,
     axesHelperSize: 50,
     showHotspotLabels: true
